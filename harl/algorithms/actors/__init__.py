@@ -21,4 +21,6 @@ ALGO_REGISTRY = {
     "maddpg": MADDPG,
     "matd3": MATD3,
     "mappo": MAPPO,
+    "ippo": MAPPO,
+    "maca": MAPPO,
 }

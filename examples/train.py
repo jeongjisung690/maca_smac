@@ -24,8 +24,10 @@ def main():
             "maddpg",
             "matd3",
             "mappo",
+            "ippo",
+            "maca",
         ],
-        help="Algorithm name. Choose from: happo, hatrpo, haa2c, haddpg, hatd3, hasac, had3qn, maddpg, matd3, mappo.",
+        help="Algorithm name. Choose from: happo, hatrpo, haa2c, haddpg, hatd3, hasac, had3qn, maddpg, matd3, mappo, ippo, maca.",
     )
     parser.add_argument(
         "--env",
@@ -73,6 +75,18 @@ def main():
         env_args = all_config["env_args"]
     else:  # load config from corresponding yaml file
         algo_args, env_args = get_defaults_yaml_args(args["algo"], args["env"])
+
+    # logger defaults (kept backward-compatible with existing configs)
+    logger_cfg = algo_args.setdefault("logger", {})
+    logger_cfg.setdefault("log_dir", "./results")
+    logger_cfg.setdefault("use_wandb", True)
+    logger_cfg.setdefault("wandb_project", "maca_smac")
+    logger_cfg.setdefault("wandb_entity", "")
+    logger_cfg.setdefault("wandb_group", "")
+    logger_cfg.setdefault("wandb_job_type", "train")
+    logger_cfg.setdefault("wandb_run_name", "")
+    logger_cfg.setdefault("wandb_tags", [])
+
     update_args(unparsed_dict, algo_args, env_args)  # update args from command line
 
     if args["env"] == "dexhands":

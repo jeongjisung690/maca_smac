@@ -26,7 +26,7 @@ class PettingZooMPEEnv:
             self.max_cycles = 25
             self.args["max_cycles"] = 26
         self.cur_step = 0
-        self.module = importlib.import_module("pettingzoo.mpe." + self.scenario)
+        self.module, self.scenario = self._import_scenario_module(self.scenario)
         self.env = ss.pad_action_space_v0(
             ss.pad_observations_v0(self.module.parallel_env(**self.args))
         )
@@ -43,9 +43,18 @@ class PettingZooMPEEnv:
         return local_obs, global_state, rewards, dones, infos, available_actions
         """
         if self.discrete:
-            obs, rew, term, trunc, info = self.env.step(self.wrap(actions.flatten()))
+            step_result = self.env.step(self.wrap(actions.flatten()))
         else:
-            obs, rew, term, trunc, info = self.env.step(self.wrap(actions))
+            step_result = self.env.step(self.wrap(actions))
+        # PettingZoo parallel API:
+        # old: obs, rewards, dones, infos
+        # new: obs, rewards, terminations, truncations, infos
+        if len(step_result) == 4:
+            obs, rew, dones, info = step_result
+            term = dones
+            trunc = {agent: False for agent in self.agents}
+        else:
+            obs, rew, term, trunc, info = step_result
         self.cur_step += 1
         if self.cur_step == self.max_cycles:
             trunc = {agent: True for agent in self.agents}
@@ -68,7 +77,10 @@ class PettingZooMPEEnv:
         """Returns initial observations and states"""
         self._seed += 1
         self.cur_step = 0
-        obs = self.unwrap(self.env.reset(seed=self._seed))
+        reset_result = self.env.reset(seed=self._seed)
+        # Newer PettingZoo parallel API returns (obs_dict, info_dict).
+        obs_dict = reset_result[0] if isinstance(reset_result, tuple) else reset_result
+        obs = self.unwrap(obs_dict)
         s_obs = self.repeat(self.env.state())
         return obs, s_obs, self.get_avail_actions()
 
@@ -109,3 +121,36 @@ class PettingZooMPEEnv:
 
     def repeat(self, a):
         return [a for _ in range(self.n_agents)]
+
+    @staticmethod
+    def _import_scenario_module(scenario):
+        # Try the user-specified scenario first, then compatibility aliases.
+        alias_pairs = {
+            "simple_v2": "simple_v3",
+            "simple_spread_v2": "simple_spread_v3",
+            "simple_reference_v2": "simple_reference_v3",
+            "simple_speaker_listener_v3": "simple_speaker_listener_v4",
+        }
+        reverse_alias_pairs = {v: k for k, v in alias_pairs.items()}
+
+        candidates = [scenario]
+        if scenario in alias_pairs:
+            candidates.append(alias_pairs[scenario])
+        if scenario in reverse_alias_pairs:
+            candidates.append(reverse_alias_pairs[scenario])
+
+        for cand in candidates:
+            try:
+                return importlib.import_module("pettingzoo.mpe." + cand), cand
+            except ModuleNotFoundError:
+                pass
+            try:
+                # PettingZoo>=1.24 moved MPE to the standalone `mpe2` package.
+                return importlib.import_module("mpe2." + cand), cand
+            except ModuleNotFoundError:
+                pass
+
+        raise ModuleNotFoundError(
+            f"Cannot import MPE scenario from candidates={candidates} "
+            "in either pettingzoo.mpe or mpe2."
+        )

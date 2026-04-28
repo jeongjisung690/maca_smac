@@ -42,6 +42,8 @@ def get_active_func(activation_func):
         return nn.LeakyReLU()
     elif activation_func == "selu":
         return nn.SELU()
+    elif activation_func == "gelu":
+        return nn.GELU()
     elif activation_func == "hardswish":
         return nn.Hardswish()
     elif activation_func == "identity":

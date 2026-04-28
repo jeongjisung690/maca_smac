@@ -56,6 +56,7 @@ class OffPolicyBaseRunner:
                 args["exp_name"],
                 algo_args["seed"]["seed"],
                 logger_path=algo_args["logger"]["log_dir"],
+                logger_cfg=algo_args.get("logger", {}),
             )
             save_config(args, algo_args, env_args, self.run_dir)
             self.log_file = open(
@@ -528,7 +529,7 @@ class OffPolicyBaseRunner:
             eval_score_cnt = 0
         episode_lens = []
         one_episode_len = np.zeros(
-            self.algo_args["eval"]["n_eval_rollout_threads"], dtype=np.int
+            self.algo_args["eval"]["n_eval_rollout_threads"], dtype=int
         )
 
         eval_obs, eval_share_obs, eval_available_actions = self.eval_envs.reset()

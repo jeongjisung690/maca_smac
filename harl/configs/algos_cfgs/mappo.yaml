@@ -46,6 +46,10 @@ model:
   # network parameters
   # hidden sizes for mlp module in the network
   hidden_sizes: [128, 128]
+  # optional: actor-specific hidden sizes (if null, use hidden_sizes)
+  actor_hidden_sizes: [64, 64, 64]
+  # optional: critic-specific hidden sizes (if null, use hidden_sizes)
+  critic_hidden_sizes: [128, 128, 128]
   # activation function, choose from sigmoid, tanh, relu, leaky_relu, selu
   activation_func: relu
   # whether to use feature normalization
@@ -58,7 +62,7 @@ model:
   # whether to use rnn policy (data is not chunked for training)
   use_naive_recurrent_policy: False
   # whether to use rnn policy (data is chunked for training)
-  use_recurrent_policy: False
+  use_recurrent_policy: True
   # number of recurrent layers
   recurrent_n: 1
   # length of data chunk; only useful when use_recurrent_policy is True; episode_length has to be a multiple of data_chunk_length
@@ -79,13 +83,13 @@ model:
 algo:
   # ppo parameters
   # number of epochs for actor update
-  ppo_epoch: 5
+  ppo_epoch: 10
   # number of epochs for critic update
-  critic_epoch: 5
+  critic_epoch: 10
   # whether to use clipped value loss
   use_clipped_value_loss: True
   # clip parameter
-  clip_param: 0.2
+  clip_param: 0.1
   # number of mini-batches per epoch for actor update
   actor_num_mini_batch: 1
   # number of mini-batches per epoch for critic update

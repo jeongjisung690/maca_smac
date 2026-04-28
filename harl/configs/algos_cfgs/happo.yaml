@@ -46,6 +46,10 @@ model:
   # network parameters
   # hidden sizes for mlp module in the network
   hidden_sizes: [128, 128]
+  # optional: actor-specific hidden sizes (if null, use hidden_sizes)
+  actor_hidden_sizes: [128, 128]
+  # optional: critic-specific hidden sizes (if null, use hidden_sizes)
+  critic_hidden_sizes: [128, 128]
   # activation function, choose from sigmoid, tanh, relu, leaky_relu, selu
   activation_func: relu
   # whether to use feature normalization

@@ -3,7 +3,26 @@ import time
 import os
 import json
 import yaml
-from uu import Error
+
+
+class WandbWriter:
+    """A tiny SummaryWriter-compatible wrapper backed by wandb."""
+
+    def __init__(self, run):
+        self.run = run
+
+    def add_scalars(self, _main_tag, tag_scalar_dict, global_step):
+        self.run.log(tag_scalar_dict, step=global_step)
+
+    def export_scalars_to_json(self, _path):
+        # TensorBoard writer exports scalars to JSON on close.
+        # wandb persists metrics internally, so this is a no-op for compatibility.
+        return
+
+    def close(self):
+        import wandb
+
+        wandb.finish()
 
 
 def get_defaults_yaml_args(algo, env):
@@ -69,7 +88,7 @@ def get_task_name(env, env_args):
     return task
 
 
-def init_dir(env, env_args, algo, exp_name, seed, logger_path):
+def init_dir(env, env_args, algo, exp_name, seed, logger_path, logger_cfg=None):
     """Init directory for saving results."""
     task = get_task_name(env, env_args)
     hms_time = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
@@ -83,9 +102,39 @@ def init_dir(env, env_args, algo, exp_name, seed, logger_path):
     )
     log_path = os.path.join(results_path, "logs")
     os.makedirs(log_path, exist_ok=True)
-    from tensorboardX import SummaryWriter
+    logger_cfg = logger_cfg or {}
+    if logger_cfg.get("use_wandb", False):
+        import wandb
 
-    writter = SummaryWriter(log_path)
+        os.environ.setdefault("WANDB_DIR", results_path)
+        os.environ.setdefault("WANDB_CACHE_DIR", os.path.join(results_path, ".wandb_cache"))
+        os.environ.setdefault("WANDB_CONFIG_DIR", os.path.join(results_path, ".wandb_config"))
+
+        run_name = logger_cfg.get(
+            "wandb_run_name",
+            f"{algo}-{env}-{task}-{exp_name}-seed{seed}-{hms_time}",
+        )
+        wandb.init(
+            project=logger_cfg.get("wandb_project", "harl"),
+            entity=logger_cfg.get("wandb_entity", None) or None,
+            group=logger_cfg.get("wandb_group", None) or None,
+            job_type=logger_cfg.get("wandb_job_type", "train"),
+            name=run_name,
+            tags=logger_cfg.get("wandb_tags", []),
+            dir=results_path,
+            config={
+                "algo": algo,
+                "env": env,
+                "task": task,
+                "exp_name": exp_name,
+                "seed": seed,
+            },
+        )
+        writter = WandbWriter(wandb.run)
+    else:
+        from tensorboardX import SummaryWriter
+
+        writter = SummaryWriter(log_path)
     models_path = os.path.join(results_path, "models")
     os.makedirs(models_path, exist_ok=True)
     return results_path, log_path, models_path, writter
@@ -96,7 +145,7 @@ def is_json_serializable(value):
     try:
         json.dumps(value)
         return True
-    except Error:
+    except (TypeError, OverflowError, ValueError):
         return False
 
 

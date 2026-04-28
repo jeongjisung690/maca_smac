@@ -17,7 +17,7 @@ class MLPLayer(nn.Module):
 
         active_func = get_active_func(activation_func)
         init_method = get_init_method(initialization_method)
-        gain = nn.init.calculate_gain(activation_func)
+        gain = nn.init.calculate_gain("relu" if activation_func == "gelu" else activation_func)
 
         def init_(m):
             return init(m, init_method, lambda x: nn.init.constant_(x, 0), gain=gain)

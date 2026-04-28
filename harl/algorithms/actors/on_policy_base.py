@@ -28,6 +28,7 @@ class OnPolicyBase:
         self.lr = args["lr"]
         self.opti_eps = args["opti_eps"]
         self.weight_decay = args["weight_decay"]
+        self.betas = tuple(args.get("betas", [0.9, 0.999]))
         # save observation and action spaces
         self.obs_space = obs_space
         self.act_space = act_space
@@ -38,6 +39,7 @@ class OnPolicyBase:
             self.actor.parameters(),
             lr=self.lr,
             eps=self.opti_eps,
+            betas=self.betas,
             weight_decay=self.weight_decay,
         )
 

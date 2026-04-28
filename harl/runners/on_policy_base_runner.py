@@ -37,8 +37,14 @@ class OnPolicyBaseRunner:
         self.algo_args = algo_args
         self.env_args = env_args
 
-        self.hidden_sizes = algo_args["model"]["hidden_sizes"]
-        self.rnn_hidden_size = self.hidden_sizes[-1]
+        self.actor_hidden_sizes = algo_args["model"].get(
+            "actor_hidden_sizes", algo_args["model"]["hidden_sizes"]
+        )
+        self.critic_hidden_sizes = algo_args["model"].get(
+            "critic_hidden_sizes", algo_args["model"]["hidden_sizes"]
+        )
+        self.actor_rnn_hidden_size = self.actor_hidden_sizes[-1]
+        self.critic_rnn_hidden_size = self.critic_hidden_sizes[-1]
         self.recurrent_n = algo_args["model"]["recurrent_n"]
         self.action_aggregation = algo_args["algo"]["action_aggregation"]
         self.state_type = env_args.get("state_type", "EP")
@@ -54,6 +60,7 @@ class OnPolicyBaseRunner:
                 args["exp_name"],
                 algo_args["seed"]["seed"],
                 logger_path=algo_args["logger"]["log_dir"],
+                logger_cfg=algo_args.get("logger", {}),
             )
             save_config(args, algo_args, env_args, self.run_dir)
         # set the title of the process
@@ -93,11 +100,24 @@ class OnPolicyBaseRunner:
         print("observation_space: ", self.envs.observation_space)
         print("action_space: ", self.envs.action_space)
 
+        actor_model_args = {**algo_args["model"], **algo_args["algo"]}
+        actor_model_args["hidden_sizes"] = self.actor_hidden_sizes
+        critic_model_args = {**algo_args["model"], **algo_args["algo"]}
+        critic_model_args["hidden_sizes"] = self.critic_hidden_sizes
+        actor_buffer_args = {**algo_args["train"], **algo_args["model"]}
+        actor_buffer_args["hidden_sizes"] = self.actor_hidden_sizes
+        critic_buffer_args = {
+            **algo_args["train"],
+            **algo_args["model"],
+            **algo_args["algo"],
+        }
+        critic_buffer_args["hidden_sizes"] = self.critic_hidden_sizes
+
         # actor
         if self.share_param:
             self.actor = []
             agent = ALGO_REGISTRY[args["algo"]](
-                {**algo_args["model"], **algo_args["algo"]},
+                actor_model_args,
                 self.envs.observation_space[0],
                 self.envs.action_space[0],
                 device=self.device,
@@ -116,7 +136,7 @@ class OnPolicyBaseRunner:
             self.actor = []
             for agent_id in range(self.num_agents):
                 agent = ALGO_REGISTRY[args["algo"]](
-                    {**algo_args["model"], **algo_args["algo"]},
+                    actor_model_args,
                     self.envs.observation_space[agent_id],
                     self.envs.action_space[agent_id],
                     device=self.device,
@@ -127,7 +147,7 @@ class OnPolicyBaseRunner:
             self.actor_buffer = []
             for agent_id in range(self.num_agents):
                 ac_bu = OnPolicyActorBuffer(
-                    {**algo_args["train"], **algo_args["model"]},
+                    actor_buffer_args,
                     self.envs.observation_space[agent_id],
                     self.envs.action_space[agent_id],
                 )
@@ -135,7 +155,7 @@ class OnPolicyBaseRunner:
 
             share_observation_space = self.envs.share_observation_space[0]
             self.critic = VCritic(
-                {**algo_args["model"], **algo_args["algo"]},
+                critic_model_args,
                 share_observation_space,
                 device=self.device,
             )
@@ -143,14 +163,14 @@ class OnPolicyBaseRunner:
                 # EP stands for Environment Provided, as phrased by MAPPO paper.
                 # In EP, the global states for all agents are the same.
                 self.critic_buffer = OnPolicyCriticBufferEP(
-                    {**algo_args["train"], **algo_args["model"], **algo_args["algo"]},
+                    critic_buffer_args,
                     share_observation_space,
                 )
             elif self.state_type == "FP":
                 # FP stands for Feature Pruned, as phrased by MAPPO paper.
                 # In FP, the global states for all agents are different, and thus needs the dimension of the number of agents.
                 self.critic_buffer = OnPolicyCriticBufferFP(
-                    {**algo_args["train"], **algo_args["model"], **algo_args["algo"]},
+                    critic_buffer_args,
                     share_observation_space,
                     self.num_agents,
                 )
@@ -363,7 +383,7 @@ class OnPolicyBaseRunner:
                 (dones_env == True).sum(),
                 self.num_agents,
                 self.recurrent_n,
-                self.rnn_hidden_size,
+                self.actor_rnn_hidden_size,
             ),
             dtype=np.float32,
         )
@@ -371,7 +391,11 @@ class OnPolicyBaseRunner:
         # If env is done, then reset rnn_state_critic to all zero
         if self.state_type == "EP":
             rnn_states_critic[dones_env == True] = np.zeros(
-                ((dones_env == True).sum(), self.recurrent_n, self.rnn_hidden_size),
+                (
+                    (dones_env == True).sum(),
+                    self.recurrent_n,
+                    self.critic_rnn_hidden_size,
+                ),
                 dtype=np.float32,
             )
         elif self.state_type == "FP":
@@ -380,7 +404,7 @@ class OnPolicyBaseRunner:
                     (dones_env == True).sum(),
                     self.num_agents,
                     self.recurrent_n,
-                    self.rnn_hidden_size,
+                    self.critic_rnn_hidden_size,
                 ),
                 dtype=np.float32,
             )
@@ -509,7 +533,7 @@ class OnPolicyBaseRunner:
                 self.algo_args["eval"]["n_eval_rollout_threads"],
                 self.num_agents,
                 self.recurrent_n,
-                self.rnn_hidden_size,
+                self.actor_rnn_hidden_size,
             ),
             dtype=np.float32,
         )
@@ -564,7 +588,7 @@ class OnPolicyBaseRunner:
                     (eval_dones_env == True).sum(),
                     self.num_agents,
                     self.recurrent_n,
-                    self.rnn_hidden_size,
+                    self.actor_rnn_hidden_size,
                 ),
                 dtype=np.float32,
             )
@@ -609,7 +633,7 @@ class OnPolicyBaseRunner:
                         self.env_num,
                         self.num_agents,
                         self.recurrent_n,
-                        self.rnn_hidden_size,
+                        self.actor_rnn_hidden_size,
                     ),
                     dtype=np.float32,
                 )
@@ -664,7 +688,7 @@ class OnPolicyBaseRunner:
                         self.env_num,
                         self.num_agents,
                         self.recurrent_n,
-                        self.rnn_hidden_size,
+                        self.actor_rnn_hidden_size,
                     ),
                     dtype=np.float32,
                 )
