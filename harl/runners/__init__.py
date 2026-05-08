@@ -1,6 +1,7 @@
 """Runner registry."""
 from harl.runners.on_policy_ha_runner import OnPolicyHARunner
 from harl.runners.on_policy_ma_runner import OnPolicyMARunner
+from harl.runners.on_policy_maca_basic_runner import OnPolicyMACABasicRunner
 from harl.runners.on_policy_maca_runner import OnPolicyMACARunner
 from harl.runners.off_policy_ha_runner import OffPolicyHARunner
 from harl.runners.off_policy_ma_runner import OffPolicyMARunner
@@ -18,4 +19,5 @@ RUNNER_REGISTRY = {
     "mappo": OnPolicyMARunner,
     "ippo": OnPolicyMARunner,
     "maca": OnPolicyMACARunner,
+    "maca_basic": OnPolicyMACABasicRunner,
 }

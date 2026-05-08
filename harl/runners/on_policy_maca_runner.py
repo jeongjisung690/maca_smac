@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from harl.algorithms.critics.maca_critic import MACACritic
+from harl.common.valuenorm import ValueNorm
 from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 from harl.utils.envs_tools import check
 
@@ -30,15 +31,40 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
                 raise NotImplementedError("MACA initial implementation supports Discrete actions only.")
 
         obs_space0 = self.envs.observation_space[0]
+        share_obs_space0 = self.envs.share_observation_space[0]
         action_dim = self.envs.action_space[0].n
         for aid in range(1, self.num_agents):
             assert self.envs.observation_space[aid] == obs_space0, "MACA expects homogeneous observation spaces."
             assert self.envs.action_space[aid].n == action_dim, "MACA expects homogeneous discrete action spaces."
+            assert (
+                self.envs.share_observation_space[aid] == share_obs_space0
+            ), "MACA expects homogeneous share observation spaces."
+
+        self.maca_critic_input = str(
+            self.algo_args["algo"].get("maca_critic_input", "local")
+        ).lower()
+        self.maca_use_agent_id = bool(self.algo_args["algo"].get("maca_use_agent_id", True))
+        if self.maca_critic_input not in ("local", "global", "local_plus_global"):
+            raise ValueError(
+                f"Unsupported maca_critic_input={self.maca_critic_input}, "
+                "choose from ['local', 'global', 'local_plus_global']."
+            )
+
+        local_obs_dim = int(obs_space0.shape[0])
+        share_obs_dim = int(share_obs_space0.shape[0])
+        if self.maca_critic_input == "local":
+            critic_obs_dim = local_obs_dim
+        elif self.maca_critic_input == "global":
+            critic_obs_dim = share_obs_dim
+        else:
+            critic_obs_dim = local_obs_dim + share_obs_dim
+        if self.maca_use_agent_id:
+            critic_obs_dim += self.num_agents
 
         critic_args = {**self.algo_args["model"], **self.algo_args["algo"]}
         self.critic = MACACritic(
             critic_args,
-            obs_space0,
+            critic_obs_dim,
             self.num_agents,
             action_dim,
             device=self.device,
@@ -57,11 +83,34 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
         self.maca_cmaes_deterministic = bool(
             self.algo_args["algo"].get("maca_cmaes_deterministic", False)
         )
+        self.maca_advantage_estimator = str(
+            self.algo_args["algo"].get("maca_advantage_estimator", "gae")
+        ).lower()
+        self.maca_baseline_type = str(
+            self.algo_args["algo"].get("maca_baseline_type", "full")
+        ).lower()
+        if self.maca_advantage_estimator not in ("gae", "direct_q"):
+            raise ValueError(
+                f"Unsupported maca_advantage_estimator={self.maca_advantage_estimator}, "
+                "choose from ['gae', 'direct_q']."
+            )
+        if self.maca_baseline_type not in ("full", "jnt", "ind", "cor"):
+            raise ValueError(
+                f"Unsupported maca_baseline_type={self.maca_baseline_type}, "
+                "choose from ['full', 'jnt', 'ind', 'cor']."
+            )
+        self.gamma = float(self.algo_args["algo"]["gamma"])
+        self.gae_lambda = float(self.algo_args["algo"]["gae_lambda"])
+        self.use_gae = bool(self.algo_args["algo"]["use_gae"])
+        self.use_proper_time_limits = bool(self.algo_args["train"]["use_proper_time_limits"])
         self._cma_es = None
         self._cma_baseline_return = None
 
-        # MACA critic does not use ValueNorm in this initial implementation.
-        self.value_normalizer = None
+        # Keep base runner's ValueNorm behavior (enabled by train.use_valuenorm).
+        if self.algo_args["train"]["use_valuenorm"]:
+            self.q_value_normalizer = ValueNorm(1, device=self.device)
+        else:
+            self.q_value_normalizer = None
 
     def _apply_warmup_lr(self):
         """Apply linear LR warmup for MACA."""
@@ -131,9 +180,33 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
             actions_agents.append(torch.from_numpy(self.actor_buffer[agent_id].actions))
             active_masks_agents.append(torch.from_numpy(self.actor_buffer[agent_id].active_masks[:-1]))
 
-        obs = torch.stack(obs_agents, dim=2).to(device=self.device, dtype=torch.float32)  # (T+1, N, A, O)
+        local_obs = torch.stack(obs_agents, dim=2).to(device=self.device, dtype=torch.float32)  # (T+1, N, A, O_local)
         actions = torch.stack(actions_agents, dim=2).to(device=self.device, dtype=torch.float32)  # (T, N, A, 1)
         active_masks = torch.stack(active_masks_agents, dim=2).to(device=self.device, dtype=torch.float32)  # (T, N, A, 1)
+
+        share_obs_buf = torch.from_numpy(self.critic_buffer.share_obs).to(
+            device=self.device, dtype=torch.float32
+        )
+        if share_obs_buf.dim() == 3:
+            # EP: (T+1, N, S) -> (T+1, N, A, S)
+            share_obs = share_obs_buf.unsqueeze(2).repeat(1, 1, self.num_agents, 1)
+        else:
+            # FP: (T+1, N, A, S)
+            share_obs = share_obs_buf
+
+        if self.maca_critic_input == "local":
+            obs = local_obs
+        elif self.maca_critic_input == "global":
+            obs = share_obs
+        else:
+            obs = torch.cat([local_obs, share_obs], dim=-1)
+
+        if self.maca_use_agent_id:
+            agent_id = torch.eye(self.num_agents, device=self.device, dtype=torch.float32)
+            agent_id = agent_id.view(1, 1, self.num_agents, self.num_agents).repeat(
+                obs.shape[0], obs.shape[1], 1, 1
+            )
+            obs = torch.cat([obs, agent_id], dim=-1)
 
         action_idx = actions.long().squeeze(-1)  # (T, N, A)
         action_onehot = F.one_hot(action_idx, num_classes=policy_probs.shape[-1]).float()  # (T, N, A, D)
@@ -145,16 +218,22 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
         # Rewards/masks from critic buffer (EP/FP compatible)
         rewards = torch.from_numpy(self.critic_buffer.rewards).to(device=self.device, dtype=torch.float32)
         masks = torch.from_numpy(self.critic_buffer.masks[1:]).to(device=self.device, dtype=torch.float32)
+        bad_masks = torch.from_numpy(self.critic_buffer.bad_masks[1:]).to(
+            device=self.device, dtype=torch.float32
+        )
         if rewards.dim() == 4:
             rewards = rewards[:, :, 0, :]  # FP -> use team reward of first agent
         if masks.dim() == 4:
             masks = masks[:, :, 0, :]
+        if bad_masks.dim() == 4:
+            bad_masks = bad_masks[:, :, 0, :]
 
         # Flatten transitions t in [0, T-1]
         obs_flat = obs[:-1].reshape(-1, self.num_agents, obs.shape[-1])
         next_obs_flat = obs[1:].reshape(-1, self.num_agents, obs.shape[-1])
         action_onehot_flat = action_onehot.reshape(-1, self.num_agents, action_onehot.shape[-1])
         policy_probs_flat = policy_probs[:-1].reshape(-1, self.num_agents, policy_probs.shape[-1])
+        next_policy_probs_flat = policy_probs[1:].reshape(-1, self.num_agents, policy_probs.shape[-1])
         next_action_onehot_flat = next_action_onehot.reshape(-1, self.num_agents, action_onehot.shape[-1])
         rewards_flat = rewards.reshape(-1, 1)
         masks_flat = masks.reshape(-1, 1)
@@ -165,15 +244,100 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
             "next_obs_flat": next_obs_flat,
             "action_onehot_flat": action_onehot_flat,
             "policy_probs_flat": policy_probs_flat,
+            "next_policy_probs_flat": next_policy_probs_flat,
             "next_action_onehot_flat": next_action_onehot_flat,
             "rewards_flat": rewards_flat,
             "masks_flat": masks_flat,
+            "rewards": rewards,
+            "masks": masks,
+            "bad_masks": bad_masks,
             "active_masks": active_masks,
         }
+
+    def _select_maca_baseline(self, terms, baseline_type):
+        """Select baseline tensor (B, A, 1) from MACA terms."""
+        if baseline_type == "full":
+            return terms["b_maca"]
+        if baseline_type == "jnt":
+            return terms["b_jnt"].unsqueeze(1).repeat(1, self.num_agents, 1)
+        if baseline_type == "ind":
+            return terms["b_ind"]
+        if baseline_type == "cor":
+            return terms["b_cor"]
+        raise ValueError(f"Unknown baseline_type: {baseline_type}")
+
+    @torch.no_grad()
+    def _compute_maca_gae_advantages(self, data, eta_vec=None):
+        """Compute GAE advantages using MACA baselines."""
+        curr_terms, adv_info = self.critic.compute_maca_terms(
+            data["obs_flat"],
+            data["action_onehot_flat"],
+            data["policy_probs_flat"],
+            eta_vec=eta_vec,
+        )
+        next_terms, _ = self.critic.compute_maca_terms(
+            data["next_obs_flat"],
+            data["next_action_onehot_flat"],
+            data["next_policy_probs_flat"],
+            eta_vec=eta_vec,
+        )
+
+        b_t = self._select_maca_baseline(curr_terms, self.maca_baseline_type)
+        b_tp1 = self._select_maca_baseline(next_terms, self.maca_baseline_type)
+
+        # MACA critic outputs are in normalized value space when ValueNorm is enabled.
+        # GAE delta uses raw rewards, so we must denormalize values before computing delta.
+        if self.value_normalizer is not None:
+            b_t = torch.from_numpy(
+                self.value_normalizer.denormalize(b_t.detach())
+            ).to(device=self.device, dtype=torch.float32)
+            b_tp1 = torch.from_numpy(
+                self.value_normalizer.denormalize(b_tp1.detach())
+            ).to(device=self.device, dtype=torch.float32)
+
+        t = self.algo_args["train"]["episode_length"]
+        n = self.algo_args["train"]["n_rollout_threads"]
+        b_t = b_t.reshape(t, n, self.num_agents, 1)
+        b_tp1 = b_tp1.reshape(t, n, self.num_agents, 1)
+
+        rewards = data["rewards"].unsqueeze(2).repeat(1, 1, self.num_agents, 1)
+        masks = data["masks"].unsqueeze(2).repeat(1, 1, self.num_agents, 1)
+        bad_masks = data["bad_masks"].unsqueeze(2).repeat(1, 1, self.num_agents, 1)
+
+        delta = rewards + self.gamma * b_tp1 * masks - b_t
+        if self.use_gae:
+            advantages = torch.zeros_like(delta)
+            gae = torch.zeros_like(delta[0])
+            for step in reversed(range(t)):
+                gae = delta[step] + self.gamma * self.gae_lambda * masks[step] * gae
+                if self.use_proper_time_limits:
+                    gae = bad_masks[step] * gae
+                advantages[step] = gae
+        else:
+            advantages = delta
+
+        adv_np = advantages.detach().cpu().numpy()
+        active_np = data["active_masks"].cpu().numpy()
+        adv_np[active_np == 0.0] = np.nan
+        mean_adv = np.nanmean(adv_np)
+        std_adv = np.nanstd(adv_np)
+        norm_adv = (advantages - mean_adv) / (std_adv + 1e-5)
+
+        baseline_code = {"full": 0.0, "jnt": 1.0, "ind": 2.0, "cor": 3.0}[self.maca_baseline_type]
+        adv_info["adv_estimator"] = 1.0  # 1: gae, 0: direct_q
+        adv_info["adv_baseline_mode"] = baseline_code
+        adv_info["adv_raw_mean"] = float(np.nanmean(adv_np))
+        adv_info["adv_raw_std"] = float(np.nanstd(adv_np))
+        adv_info["b_t_mean"] = b_t.mean().item()
+        adv_info["b_tp1_mean"] = b_tp1.mean().item()
+        return norm_adv, adv_info
 
     @torch.no_grad()
     def _compute_maca_advantages(self, data, eta_vec=None):
         """Compute normalized MACA advantages per agent."""
+        if self.maca_advantage_estimator == "gae":
+            return self._compute_maca_gae_advantages(data, eta_vec=eta_vec)
+
         adv_flat, adv_info = self.critic.compute_maca_advantages(
             data["obs_flat"],
             data["action_onehot_flat"],
@@ -193,6 +357,9 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
         std_adv = np.nanstd(adv_np)
         norm_adv = (advantages - mean_adv) / (std_adv + 1e-5)
 
+        baseline_code = {"full": 0.0, "jnt": 1.0, "ind": 2.0, "cor": 3.0}[self.maca_baseline_type]
+        adv_info["adv_estimator"] = 0.0  # 1: gae, 0: direct_q
+        adv_info["adv_baseline_mode"] = baseline_code
         return norm_adv, adv_info
 
     def _save_actor_states(self):
@@ -389,11 +556,14 @@ class OnPolicyMACARunner(OnPolicyBaseRunner):
                 "obs": data["obs_flat"],
                 "action_onehot": data["action_onehot_flat"],
                 "policy_probs": data["policy_probs_flat"],
+                "next_policy_probs": data["next_policy_probs_flat"],
                 "rewards": data["rewards_flat"],
                 "masks": data["masks_flat"],
                 "next_obs": data["next_obs_flat"],
                 "next_action_onehot": data["next_action_onehot_flat"],
-            }
+            },
+            value_normalizer=self.value_normalizer,
+            q_value_normalizer=self.q_value_normalizer,
         )
 
         critic_train_info.update(adv_info)

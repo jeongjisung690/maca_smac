@@ -97,6 +97,7 @@ class MACANet(nn.Module):
         self.n_block = args["maca_n_block"]
         self.n_head = args["maca_n_head"]
         self.zs_dim = args.get("maca_zs_dim", self.embd_dim)
+        self.critic_hidden_sizes = args.get("critic_hidden_sizes", args.get("hidden_sizes", [64, 64, 64]))
         self.maca_activation_fn = args.get("maca_activation_fn", "gelu")
         self.maca_bias = args.get("maca_bias", True)
         self.maca_weight_init = args.get("maca_weight_init", "default")
@@ -130,13 +131,34 @@ class MACANet(nn.Module):
             ]
         )
 
-        self.state_head = nn.Sequential(
-            init_activate(nn.Linear(self.embd_dim, self.zs_dim, bias=self.maca_bias)),
-            _get_activation(self.maca_activation_fn),
-            nn.LayerNorm(self.zs_dim),
+        state_mlp_layers = []
+        in_dim = self.embd_dim
+        for hidden_dim in self.critic_hidden_sizes:
+            state_mlp_layers.extend(
+                [
+                    init_activate(nn.Linear(in_dim, hidden_dim, bias=self.maca_bias)),
+                    _get_activation(self.maca_activation_fn),
+                    nn.LayerNorm(hidden_dim),
+                ]
+            )
+            in_dim = hidden_dim
+        state_mlp_layers.extend(
+            [
+                init_activate(nn.Linear(in_dim, self.zs_dim, bias=self.maca_bias)),
+                _get_activation(self.maca_activation_fn),
+                nn.LayerNorm(self.zs_dim),
+            ]
         )
+        self.state_head = nn.Sequential(*state_mlp_layers)
         self.psi_head = init_linear(nn.Linear(self.zs_dim, 3, bias=True))
-        self.q_head = init_linear(nn.Linear(self.zs_dim + self.n_agent * self.action_dim, 1, bias=self.maca_bias))
+        # Q head for Q(s, a_taken) TD learning.
+        self.q_head = init_linear(
+            nn.Linear(self.zs_dim + self.n_agent * self.action_dim, 1, bias=self.maca_bias)
+        )
+        # Baseline head for counterfactual Lin(z_s, pi_bar^G) estimation.
+        self.b_head = init_linear(
+            nn.Linear(self.zs_dim + self.n_agent * self.action_dim, 1, bias=self.maca_bias)
+        )
 
         if self.maca_weight_init.lower() == "tfixup":
             self._apply_tfixup_init()
@@ -182,6 +204,13 @@ class MACANet(nn.Module):
         q_in = torch.cat([z_s, action_flat], dim=-1)
         q = self.q_head(q_in)
         return q
+
+    def b_from_state_action_dist(self, z_s, action_dist):
+        """Compute counterfactual baseline from encoded state and action distributions."""
+        action_flat = action_dist.reshape(action_dist.shape[0], -1)
+        b_in = torch.cat([z_s, action_flat], dim=-1)
+        b = self.b_head(b_in)
+        return b
 
     def eta_dim(self):
         """Get dimension of eta parameters used by CMA-ES."""

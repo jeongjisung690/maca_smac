@@ -36,7 +36,7 @@ eval:
   # number of parallel environments for evaluation
   n_eval_rollout_threads: 10
   # number of episodes per evaluation
-  eval_episodes: 20
+  eval_episodes: 40
 render:
   # whether to use render
   use_render: False
@@ -47,7 +47,7 @@ model:
   # hidden sizes for mlp module in the network
   hidden_sizes: [128, 128]
   # optional: actor-specific hidden sizes (if null, use hidden_sizes)
-  actor_hidden_sizes: [128, 128, 128]
+  actor_hidden_sizes: [64, 64, 64]
   # optional: critic-specific hidden sizes (if null, use hidden_sizes)
   critic_hidden_sizes: [64, 64, 64]
   # activation function, choose from sigmoid, tanh, relu, leaky_relu, selu
@@ -127,13 +127,28 @@ algo:
   # method of aggregating the probability of multi-dimensional actions, choose from prod, mean
   action_aggregation: prod
   # whether to share parameter among actors
-  share_param: False
+  share_param: True
   # whether to use a fixed optimisation order
   fixed_order: True
   # MACA-specific parameters
+  # critic token input:
+  # - local: per-agent local observations
+  # - global: shared/global observations replicated per agent
+  # - local_plus_global: concatenation of local and global observations
+  maca_critic_input: local_plus_global
+  # whether to concatenate one-hot agent id to each critic token
+  maca_use_agent_id: True
   maca_sigma_mode: inverse_n
   maca_corr_threshold: ~
   maca_warmup_epochs: 10
+  # advantage estimator:
+  # - gae: MAPPO-style GAE framework with MACA baseline substituted into TD residual
+  # - direct_q: original direct A=Q-b MACA advantage
+  maca_advantage_estimator: gae
+  # baseline used in MACA advantage estimator
+  # full: psi1*b_jnt + psi2*b_ind + psi3*b_cor
+  # jnt / ind / cor: single baseline ablation mode
+  maca_baseline_type: full
   maca_v_loss_coef: 1.0
   maca_q_loss_coef: 0.5
   # whether to optimize baseline mixture weights via CMA-ES

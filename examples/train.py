@@ -26,8 +26,9 @@ def main():
             "mappo",
             "ippo",
             "maca",
+            "maca_basic",
         ],
-        help="Algorithm name. Choose from: happo, hatrpo, haa2c, haddpg, hatd3, hasac, had3qn, maddpg, matd3, mappo, ippo, maca.",
+        help="Algorithm name. Choose from: happo, hatrpo, haa2c, haddpg, hatd3, hasac, had3qn, maddpg, matd3, mappo, ippo, maca, maca_basic.",
     )
     parser.add_argument(
         "--env",

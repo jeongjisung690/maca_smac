@@ -6,7 +6,12 @@ import torch.nn as nn
 
 from harl.models.value_function_models.maca_net import MACANet
 from harl.utils.envs_tools import check
-from harl.utils.models_tools import get_grad_norm, update_linear_schedule
+from harl.utils.models_tools import (
+    get_grad_norm,
+    huber_loss,
+    mse_loss,
+    update_linear_schedule,
+)
 
 
 class MACACritic:
@@ -15,7 +20,7 @@ class MACACritic:
     This class learns Q(s,a) and multi-level baselines used by MACA advantages.
     """
 
-    def __init__(self, args, obs_space, num_agents, action_dim, device=torch.device("cpu")):
+    def __init__(self, args, obs_input, num_agents, action_dim, device=torch.device("cpu")):
         self.args = args
         self.device = device
         self.tpdv = dict(dtype=torch.float32, device=device)
@@ -30,6 +35,10 @@ class MACACritic:
         self.q_loss_coef = args.get("maca_q_loss_coef", 1.0)
         self.max_grad_norm = args["max_grad_norm"]
         self.use_max_grad_norm = args["use_max_grad_norm"]
+        self.clip_param = args["clip_param"]
+        self.huber_delta = args["huber_delta"]
+        self.use_clipped_value_loss = args["use_clipped_value_loss"]
+        self.use_huber_loss = args["use_huber_loss"]
 
         self.critic_lr = args["critic_lr"]
         self.opti_eps = args["opti_eps"]
@@ -53,7 +62,10 @@ class MACACritic:
         if abs(psi_sum - 1.0) > 1e-6:
             raise ValueError(f"maca_psi must sum to 1.0, got {psi_sum}")
 
-        obs_dim = obs_space.shape[0]
+        if isinstance(obs_input, int):
+            obs_dim = obs_input
+        else:
+            obs_dim = obs_input.shape[0]
         self.critic = MACANet(args, obs_dim, num_agents, action_dim, device)
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(),
@@ -129,13 +141,13 @@ class MACACritic:
         batch_size, n_agent, _ = action_onehot.shape
 
         q_taken = self.critic.q_from_state_action_dist(z_s, action_onehot)
-        b_jnt = self.critic.q_from_state_action_dist(z_s, policy_probs)
+        b_jnt = self.critic.b_from_state_action_dist(z_s, policy_probs)
 
         # Individual baseline: only agent i marginalized.
         ind_action_dist = action_onehot.unsqueeze(1).repeat(1, n_agent, 1, 1)
         idx = torch.arange(n_agent, device=action_onehot.device)
         ind_action_dist[:, idx, idx, :] = policy_probs[:, idx, :]
-        b_ind = self.critic.q_from_state_action_dist(
+        b_ind = self.critic.b_from_state_action_dist(
             z_s.unsqueeze(1).repeat(1, n_agent, 1).reshape(batch_size * n_agent, -1),
             ind_action_dist.reshape(batch_size * n_agent, n_agent, self.action_dim),
         ).reshape(batch_size, n_agent, 1)
@@ -144,22 +156,22 @@ class MACACritic:
         cor_action_dist = action_onehot.unsqueeze(1).repeat(1, n_agent, 1, 1)
         policy_expand = policy_probs.unsqueeze(1).repeat(1, n_agent, 1, 1)
         cor_action_dist = torch.where(corr_mask.unsqueeze(-1), policy_expand, cor_action_dist)
-        b_cor = self.critic.q_from_state_action_dist(
+        b_cor = self.critic.b_from_state_action_dist(
             z_s.unsqueeze(1).repeat(1, n_agent, 1).reshape(batch_size * n_agent, -1),
             cor_action_dist.reshape(batch_size * n_agent, n_agent, self.action_dim),
         ).reshape(batch_size, n_agent, 1)
 
         return q_taken, b_jnt, b_ind, b_cor
 
-    def compute_maca_advantages(self, obs, action_onehot, policy_probs, eta_vec=None):
-        """Compute MACA advantages.
+    def compute_maca_terms(self, obs, action_onehot, policy_probs, eta_vec=None):
+        """Compute MACA terms used by different advantage estimators.
 
         Args:
             obs: (B, A, O)
             action_onehot: (B, A, D)
             policy_probs: (B, A, D)
         Returns:
-            advantages: (B, A, 1)
+            terms: dict of tensors
             extra: dict for logging
         """
         z_s, attn_list = self.critic.encode(obs)
@@ -180,7 +192,17 @@ class MACACritic:
             + psi[:, 1].view(-1, 1, 1) * b_ind
             + psi[:, 2].view(-1, 1, 1) * b_cor
         )
-        adv = q_taken.unsqueeze(1) - b_maca
+        adv_direct = q_taken.unsqueeze(1) - b_maca
+
+        terms = {
+            "q_taken": q_taken,  # (B, 1)
+            "b_jnt": b_jnt,  # (B, 1)
+            "b_ind": b_ind,  # (B, A, 1)
+            "b_cor": b_cor,  # (B, A, 1)
+            "b_maca": b_maca,  # (B, A, 1)
+            "adv_direct": adv_direct,  # (B, A, 1)
+            "psi": psi,  # (B, 3)
+        }
 
         corr_size = corr_mask.float().sum(dim=-1).mean()
         extra = {
@@ -193,15 +215,54 @@ class MACACritic:
             "psi_ind": psi[:, 1].mean().item(),
             "psi_cor": psi[:, 2].mean().item(),
         }
-        return adv, extra
+        return terms, extra
 
-    def update(self, sample):
+    def compute_maca_advantages(self, obs, action_onehot, policy_probs, eta_vec=None):
+        """Compute direct MACA advantages A=Q-b."""
+        terms, extra = self.compute_maca_terms(obs, action_onehot, policy_probs, eta_vec=eta_vec)
+        return terms["adv_direct"], extra
+
+    def cal_v_loss(self, b_values, b_values_old, v_target):
+        """MAPPO-style clipped value loss (with optional huber) for LV."""
+        b_pred_clipped = b_values_old + (b_values - b_values_old).clamp(
+            -self.clip_param, self.clip_param
+        )
+        error_clipped = v_target - b_pred_clipped
+        error_original = v_target - b_values
+
+        if self.use_huber_loss:
+            v_loss_clipped = huber_loss(error_clipped, self.huber_delta)
+            v_loss_original = huber_loss(error_original, self.huber_delta)
+        else:
+            v_loss_clipped = mse_loss(error_clipped)
+            v_loss_original = mse_loss(error_original)
+
+        if self.use_clipped_value_loss:
+            v_loss = torch.max(v_loss_original, v_loss_clipped)
+        else:
+            v_loss = v_loss_original
+
+        return v_loss.mean()
+
+    def update(self, sample, value_normalizer=None, q_value_normalizer=None):
         """Update critic from mini-batch."""
-        obs, action_onehot, policy_probs, rewards, masks, next_obs, next_action_onehot = sample
+        (
+            obs,
+            action_onehot,
+            policy_probs,
+            b_jnt_old,
+            next_policy_probs,
+            rewards,
+            masks,
+            next_obs,
+            next_action_onehot,
+        ) = sample
 
         obs = check(obs).to(**self.tpdv)
         action_onehot = check(action_onehot).to(**self.tpdv)
         policy_probs = check(policy_probs).to(**self.tpdv)
+        b_jnt_old = check(b_jnt_old).to(**self.tpdv)
+        next_policy_probs = check(next_policy_probs).to(**self.tpdv)
         rewards = check(rewards).to(**self.tpdv)
         masks = check(masks).to(**self.tpdv)
         next_obs = check(next_obs).to(**self.tpdv)
@@ -216,10 +277,24 @@ class MACACritic:
         with torch.no_grad():
             z_s_next, _ = self.critic.encode(next_obs)
             q_next = self.critic.q_from_state_action_dist(z_s_next, next_action_onehot)
-            target = rewards + self.gamma * masks * q_next
+            v_next = self.critic.b_from_state_action_dist(z_s_next, next_policy_probs)
+            q_target = rewards + self.gamma * masks * q_next
+            v_target = rewards + self.gamma * masks * v_next
 
-        q_loss = ((q_taken - target) ** 2).mean()
-        v_loss = ((b_jnt - target) ** 2).mean()
+            if q_value_normalizer is not None:
+                q_value_normalizer.update(q_target)
+                q_target_used = q_value_normalizer.normalize(q_target)
+            else:
+                q_target_used = q_target
+
+            if value_normalizer is not None:
+                value_normalizer.update(v_target)
+                v_target_used = value_normalizer.normalize(v_target)
+            else:
+                v_target_used = v_target
+
+        q_loss = ((q_taken - q_target_used) ** 2).mean()
+        v_loss = self.cal_v_loss(b_jnt, b_jnt_old, v_target_used)
         loss = self.q_loss_coef * q_loss + self.v_loss_coef * v_loss
 
         self.critic_optimizer.zero_grad()
@@ -242,7 +317,7 @@ class MACACritic:
         }
         return info
 
-    def train(self, data):
+    def train(self, data, value_normalizer=None, q_value_normalizer=None):
         """Train critic from rollout tensors.
 
         Args:
@@ -260,6 +335,11 @@ class MACACritic:
             "critic_grad_norm": 0.0,
         }
 
+        # "Old" baseline values for clipped LV (before critic updates in this train call).
+        with torch.no_grad():
+            z_s_all, _ = self.critic.encode(data["obs"])
+            b_jnt_old_all = self.critic.b_from_state_action_dist(z_s_all, data["policy_probs"])
+
         num_updates = 0
         for _ in range(self.critic_epoch):
             perm = torch.randperm(batch_size, device=self.device)
@@ -273,12 +353,18 @@ class MACACritic:
                     data["obs"][idx],
                     data["action_onehot"][idx],
                     data["policy_probs"][idx],
+                    b_jnt_old_all[idx],
+                    data["next_policy_probs"][idx],
                     data["rewards"][idx],
                     data["masks"][idx],
                     data["next_obs"][idx],
                     data["next_action_onehot"][idx],
                 )
-                info = self.update(sample)
+                info = self.update(
+                    sample,
+                    value_normalizer=value_normalizer,
+                    q_value_normalizer=q_value_normalizer,
+                )
                 for k in train_info:
                     train_info[k] += info[k]
                 num_updates += 1

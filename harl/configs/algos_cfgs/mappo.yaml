@@ -36,7 +36,7 @@ eval:
   # number of parallel environments for evaluation
   n_eval_rollout_threads: 10
   # number of episodes per evaluation
-  eval_episodes: 20
+  eval_episodes: 40
 render:
   # whether to use render
   use_render: False
